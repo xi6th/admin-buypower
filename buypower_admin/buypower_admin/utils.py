@@ -3,6 +3,7 @@ import json
 import hmac
 import hashlib
 import requests
+from copy import deepcopy
 
 def safe_log_error(message, title="Log"):
     """Safely log errors with proper title length limits"""
@@ -55,32 +56,97 @@ def _verify_webhook_signature(raw_body):
     return hmac.compare_digest(computed, signature)
 
 
-def _forward_to_site(site_name, payload):
-    """
-    Forward the webhook payload to a client site's wallet_log endpoint.
+def _webhook_object(value, label):
+    if not value:
+        return {}
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError(f"Webhook {label} must be an object")
+    return value
 
-    Verifies the site answered HTTP 200 and retries on failure — the client
-    site dedupes on (reference, event), so retries are safe. A reference is
-    logged to the Error Log if all attempts fail, for manual replay.
-    """
-    if not site_name:
-        return
-    url = f"https://{site_name}/api/method/purpledove_payment.utils.wallet_log"
+
+def _normalise_wallet_payload(payload):
+    """Support nested v2 and flat legacy fields without changing the audit payload."""
+    payload = deepcopy(_webhook_object(payload, "payload"))
+    event = payload.get("type") or payload.get("event")
+    if not isinstance(event, str) or not event:
+        raise ValueError("Webhook event is required")
+    data = _webhook_object(payload.get("data"), "data")
+    metadata = _webhook_object(data.get("metadata"), "metadata")
+    source = _webhook_object(data.get("source"), "source")
+    destination = _webhook_object(data.get("destination"), "destination")
+    for nested, prefix in ((source, "source"), (destination, "destination")):
+        for key in ("accountNumber", "accountName", "bankName", "bankCode"):
+            flat_key = prefix + key[0].upper() + key[1:]
+            if not nested.get(key) and data.get(flat_key):
+                nested[key] = data[flat_key]
+    is_transfer = "transfer" in event.lower() or "outflow" in event.lower()
+    if is_transfer and not source.get("accountNumber") and metadata.get("source_account_number"):
+        source["accountNumber"] = metadata["source_account_number"]
+    if not is_transfer and not destination.get("accountNumber") and data.get("accountNumber"):
+        destination["accountNumber"] = data["accountNumber"]
+    if not data.get("reference") and data.get("transactionReference"):
+        data["reference"] = data["transactionReference"]
+    data.update(source=source, destination=destination, metadata=metadata)
+    payload["data"] = data
+    return payload
+
+
+def _resolve_client_site(payload):
+    event = payload.get("type") or payload.get("event")
+    data = payload["data"]
+    is_transfer = "transfer" in event.lower() or "outflow" in event.lower()
+    # Legacy outgoing payloads use accountNumber for the BENEFICIARY. Only
+    # the explicit source account is safe for looking up the paying wallet.
+    our_account = data["source" if is_transfer else "destination"].get("accountNumber")
+    site_name = data["metadata"].get("site") if is_transfer else None
+    client_wallet = None
+    if not site_name and our_account:
+        wallets = frappe.get_all(
+            "Client Wallet",
+            filters={"account_number": our_account},
+            fields=["name", "wallet_name", "account_number", "site_name", "wallet_status"],
+            limit=1,
+        )
+        if wallets:
+            client_wallet = wallets[0]
+            site_name = client_wallet.site_name
+    return site_name, client_wallet, our_account
+
+
+def _forward_to_site(site_name, payload):
+    """Only acknowledge forwarding after the client explicitly accepts the event."""
     data = payload.get("data", {}) or {}
     reference = data.get("reference") or data.get("transactionReference")
+    event = payload.get("type") or payload.get("event")
+    if not site_name:
+        frappe.log_error(
+            title="Webhook Not Forwarded",
+            message=f"No client site for event={event!r}, reference={reference!r}; check the source wallet registration.",
+        )
+        return False
+    url = f"https://{site_name}/api/method/purpledove_payment.utils.wallet_log"
     last_err = None
     for attempt in range(3):
         try:
-            resp = requests.post(url, json=payload, timeout=5)
-            if resp.status_code == 200:
-                return
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-        except Exception as e:
-            last_err = str(e)[:200]
+            response = requests.post(url, json=payload, timeout=5)
+            if response.status_code == 200:
+                body = response.json()
+                result = body.get("message", body) if isinstance(body, dict) else None
+                if isinstance(result, dict) and result.get("success") is True:
+                    return True
+                detail = result.get("error") if isinstance(result, dict) else None
+                last_err = f"Client did not acknowledge success: {str(detail or result)[:200]}"
+            else:
+                last_err = f"HTTP {response.status_code}: {response.text[:200]}"
+        except Exception as error:
+            last_err = str(error)[:200]
     frappe.log_error(
         title="Wallet Forwarding Failed",
-        message=f"Gave up forwarding to {url} (reference={reference!r}) after 3 attempts: {last_err}",
+        message=f"Gave up forwarding event={event!r} to {url} (reference={reference!r}) after 3 attempts: {last_err}",
     )
+    return False
 
 
 @frappe.whitelist(allow_guest=True)
@@ -100,7 +166,8 @@ def wallet_log():
             frappe.local.response["http_status_code"] = 401
             return {"success": False, "error": "Invalid webhook signature"}
 
-        payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        original_payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        payload = _normalise_wallet_payload(original_payload)
 
         # v2 uses "type"; legacy uses "event"
         event = payload.get("type") or payload.get("event")
@@ -129,13 +196,7 @@ def wallet_log():
         # Use raw status from webhook (no mapping)
         log_status = data.get("status") or (event.split(".")[-1] if event else "")
 
-        # Our reserved account: for an inflow it is the destination; for a
-        # transfer the source wallet (destination is the external recipient).
-        if is_transfer:
-            our_account = source.get("accountNumber") or metadata.get("source_account_number")
-        else:
-            our_account = destination.get("accountNumber")
-        our_account = our_account or data.get("accountNumber")
+        site_name, client_wallet_info, our_account = _resolve_client_site(payload)
 
         # Insert admin log (doctype name has a double space, kept as-is)
         # autoname uses transaction_reference + hash to allow reversals/refunds
@@ -159,40 +220,21 @@ def wallet_log():
             "status": log_status,
             "narration": data.get("narration"),
             "metadata": json.dumps(metadata),
-            "data_details": json.dumps(payload),
+            "data_details": json.dumps(original_payload),
         })
         wallet_log_doc.insert(ignore_permissions=True)
 
-        # Resolve the destination site for forwarding.
-        # Transfers carry the originating site in metadata; inflows are matched
-        # to a Client Wallet by the credited account number.
-        client_wallet_info = None
-        site_name = metadata.get("site") if is_transfer else None
-        if not site_name and our_account:
-            wallet_list = frappe.get_all(
-                "Client Wallet",
-                filters={"account_number": our_account},
-                fields=["name", "wallet_name", "account_number", "site_name", "wallet_status"],
-                limit=1,
-            )
-            if wallet_list:
-                cw = wallet_list[0]
-                site_name = cw.site_name
-                client_wallet_info = {
-                    "name": cw.name,
-                    "wallet_name": cw.wallet_name,
-                    "account_number": cw.account_number,
-                    "site_name": cw.site_name,
-                    "wallet_status": cw.wallet_status,
-                }
-            elif our_account:
-                frappe.log_error(
-                    title="Webhook Not Forwarded",
-                    message=f"No Client Wallet found for account_number={our_account!r}. Event '{event}' dropped."
-                )
-
-        _forward_to_site(site_name, payload)
+        # Keep the original bank event even when delivery fails. BuyPower
+        # receives a non-2xx response so it can retry the webhook, not the payment.
         frappe.db.commit()
+        if not _forward_to_site(site_name, payload):
+            frappe.local.response["http_status_code"] = 502 if site_name else 503
+            return {
+                "success": False,
+                "message": "Webhook logged, but client delivery failed",
+                "forwarded_to": site_name,
+                "transaction_reference": data.get("reference"),
+            }
 
         return {
             "success": True,
@@ -201,9 +243,11 @@ def wallet_log():
             "client_wallet": client_wallet_info,
         }
 
-    except json.JSONDecodeError:
-        return {"success": False, "error": "Invalid JSON received"}
+    except (json.JSONDecodeError, ValueError) as error:
+        frappe.local.response["http_status_code"] = 400
+        return {"success": False, "error": str(error)}
     except Exception as e:
+        frappe.local.response["http_status_code"] = 500
         frappe.log_error(title="Wallet Log Error", message=str(e))
         return {"success": False, "error": str(e)}
 

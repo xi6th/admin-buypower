@@ -1,81 +1,65 @@
-import frappe
 import json
-import requests
 
-def resend_webhooks_to_clients():
-    """Resend all Purpledove Admin Log entries to their respective client sites."""
+import frappe
 
-    # Get all logs that have a transaction_reference
+from buypower_admin.buypower_admin.utils import (
+    _forward_to_site,
+    _normalise_wallet_payload,
+    _resolve_client_site,
+)
+
+
+def resend_webhooks_to_clients(transaction_reference=None, event=None, dry_run=False):
+    """Replay logged bank events, optionally limited to one reference/event.
+
+    A dry run only resolves destinations; it never sends an HTTP request.
+    This replays webhooks and does not call the bank's transfer API.
+    """
+    filters = {"transaction_reference": ["is", "set"]}
+    if transaction_reference:
+        filters["transaction_reference"] = transaction_reference
+    if event:
+        filters["event"] = event
     logs = frappe.get_all(
         "Purpledove Admin  Log",
-        fields=["name", "transaction_reference", "event", "data_details", "account_number"],
-        filters={"transaction_reference": ["is", "set"]},
-        limit=500  # Process in batches
+        fields=["name", "transaction_reference", "event", "data_details"],
+        filters=filters,
+        order_by="creation asc, name asc",
+        limit=500,
     )
-
-    print(f"Found {len(logs)} logs to process")
-
-    success_count = 0
-    error_count = 0
-    skipped_count = 0
-
+    success_count = error_count = skipped_count = 0
+    items = []
     for log in logs:
+        item = {"name": log.name, "transaction_reference": log.transaction_reference, "event": log.event}
+        items.append(item)
         try:
-            # Parse the data_details to get the original payload
-            payload = json.loads(log.data_details) if log.data_details else {}
-
-            if not payload:
-                print(f"Skipping {log.name}: No payload data")
+            if not log.data_details:
+                item.update(status="skipped", error="No original webhook payload")
                 skipped_count += 1
                 continue
-
-            # Get the account_number from the log
-            account_number = log.account_number
-
-            if not account_number:
-                print(f"Skipping {log.name}: No account_number")
-                skipped_count += 1
-                continue
-
-            # Find the client wallet for this account
-            wallet = frappe.get_all(
-                "Client Wallet",
-                filters={"account_number": account_number},
-                fields=["site_name", "wallet_name"],
-                limit=1
-            )
-
-            if not wallet:
-                print(f"Skipping {log.name}: No wallet found for account {account_number}")
-                skipped_count += 1
-                continue
-
-            site_name = wallet[0].site_name
-            wallet_name = wallet[0].wallet_name
-
-            # Forward to client site
-            url = f"https://{site_name}/api/method/purpledove_payment.utils.wallet_log"
-
-            try:
-                response = requests.post(url, json=payload, timeout=10)
-                if response.status_code == 200:
-                    print(f"✓ Sent {log.name} to {site_name} ({wallet_name})")
-                    success_count += 1
-                else:
-                    print(f"✗ Failed {log.name} to {site_name}: {response.status_code}")
+            payload = _normalise_wallet_payload(json.loads(log.data_details))
+            site_name, _, _ = _resolve_client_site(payload)
+            item["site_name"] = site_name
+            if dry_run:
+                item["status"] = "ready" if site_name else "unroutable"
+                if not site_name:
                     error_count += 1
-            except Exception as e:
-                print(f"✗ Error sending {log.name} to {site_name}: {str(e)[:50]}")
+                continue
+            if _forward_to_site(site_name, payload):
+                item["status"] = "forwarded"
+                success_count += 1
+            else:
+                item["status"] = "failed"
                 error_count += 1
-
-        except Exception as e:
-            print(f"✗ Error processing {log.name}: {str(e)[:50]}")
+        except Exception as error:
+            item.update(status="failed", error=str(error)[:200])
             error_count += 1
+    return {"success": success_count, "errors": error_count, "skipped": skipped_count,
+            "dry_run": bool(dry_run), "items": items}
 
-    print(f"\nSummary: {success_count} successful, {error_count} errors, {skipped_count} skipped")
-    return {"success": success_count, "errors": error_count, "skipped": skipped_count}
 
-@frappe.whitelist()
-def resend_webhooks():
-    """Whitelisted function to resend webhooks to client sites."""
-    return resend_webhooks_to_clients()
+@frappe.whitelist(methods=["POST"])
+def resend_webhooks(transaction_reference=None, event=None, dry_run=False):
+    """Only administrators may replay events that can affect wallet balances."""
+    frappe.only_for("System Manager")
+    return resend_webhooks_to_clients(transaction_reference, event, dry_run)
